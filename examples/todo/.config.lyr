@@ -1,0 +1,8 @@
+let env.std.build.(binary, external, package)
+
+let frame := external (package := "cli", name := "frame")
+
+// The todo example: a task file with four subcommands.
+let {pub} todo := package (
+  targets := [binary (name := "todo", source := "main.lyr", deps := [frame])],
+)

@@ -10,7 +10,7 @@ let env.core.(
 )
 let env.deps.cli.frame.(
   argument, command, flag, found, group, has, help_of, interpret, leaf, message,
-  operand, parse, refuse, run, show, spec, value_of,
+  operand, parse, refuse, run, show, spec, value_of, value_or,
 )
 let env.std.(list, list.(cons, list, nil), testing.(expect, it, suite), text)
 
@@ -121,6 +121,18 @@ let main :=
       ) "show note say - say the words\n\nUsage: note say [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -h, --help  show this help\n\nArguments:\n  text  the note\n"
     with it "shows the version of the root"
       expect (outcome_of (words "--version")) "show note 1.2.3\n"
+    with it "reads help after the arguments"
+      expect (
+        outcome_of (words "say hi --help")
+      ) "show note say - say the words\n\nUsage: note say [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -h, --help  show this help\n\nArguments:\n  text  the note\n"
+    with it "keeps a text after the separator as a value"
+      expect (
+        outcome_of (words "say -- --help")
+      ) "say|tag=none first=some --help loud=false"
+    with it "falls back to another value for a missing option"
+      expect (fallback_text (words "hi")) "fallback"
+    with it "uses the option value before the fallback"
+      expect (fallback_text (words "--tag=x hi")) "x"
     with it "finds the help of a path"
       expect (
         help_at "say"
@@ -142,6 +154,11 @@ let outcome_of : list string -> string / alloc, fail oom :=
     | show text   -> "show ${text}"
     | refuse text -> "refuse ${text}"
     | run (path := path, found := found) -> "${path_text path}|${parsed_text found}"
+
+let fallback_text : list string -> string / alloc, fail oom :=
+  | args -> match parse (app ()) args with
+    | ok parsed -> value_or "tag" "fallback" parsed
+    | err _     -> "err"
 
 let help_at : str -> string / alloc, fail oom :=
   | name -> match help_of (root ()) (cons ("${name}", nil)) with

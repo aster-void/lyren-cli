@@ -1,0 +1,215 @@
+// count: lines, words and bytes of files, or of the standard input.
+// A file that cannot be read is named on the error output, the others
+// still count, and the program leaves with 1.
+let env.core.(
+  array.(slice, vec),
+  bool.(bool, false, true),
+  effect.(diverge, fail, log, state),
+  failure.(oom),
+  mem.(alloc, arena, mut, ref),
+  num.(u8, u32),
+  option.(some),
+  result.(err, ok),
+  text.(string),
+)
+let env.deps.cli.frame.(
+  argument, flag, found, has, interpret, leaf, refuse, run, show, spec,
+)
+let env.std.(
+  fmt, fs,
+  host.(arguments, exit, failure, gather_input, print, print_error, reason, success),
+  io.(println),
+  list,
+  list.(cons, list, nil),
+  text, vec,
+)
+
+let room := arena 1000000
+
+// What the bytes say so far. in_word remembers whether the last byte was
+// part of a word, and the empty line between two words clears it.
+let scan := (
+  lines   : u32,
+  words   : u32,
+  bytes   : u32,
+  in_word : bool,
+)
+
+let empty : scan := (
+  lines   := 0,
+  words   := 0,
+  bytes   := 0,
+  in_word := false,
+)
+
+let program : () -> spec / alloc, fail oom :=
+  | () -> (
+    let lines := flag (
+      name  := "lines",
+      about := "count lines",
+      takes := false,
+      short := some "l",
+    );
+    let words := flag (
+      name  := "words",
+      about := "count words",
+      takes := false,
+      short := some "w",
+    );
+    let bytes := flag (
+      name  := "bytes",
+      about := "count bytes",
+      takes := false,
+      short := some "c",
+    );
+    let file := argument (
+      name  := "file",
+      about := "a file to count (default: the input)",
+      needs := false,
+      many  := true,
+    );
+    let last        := cons (bytes, nil);
+    let tail        := cons (words, last);
+    let option_list := cons (lines, tail);
+    (
+      name      := "count",
+      about     := "count lines, words and bytes",
+      version   := some "0.1.0",
+      options   := option_list,
+      arguments := cons (file, nil),
+    )
+  )
+
+let main :=
+  | () -> (
+    let cli  := leaf (program ());
+    let args := arguments ();
+    match interpret cli args with
+      | show answer -> (
+        let _ := print answer;
+        success
+      )
+      | refuse why  -> (
+        let _ := print_error why;
+        failure 2
+      )
+      | run (path := _, found := found) -> count_with found
+  )
+
+let count_with : found -> exit / alloc, fail oom, fs.read, io, log, state, diverge :=
+  | parsed -> (
+    let on_lines := has "lines" parsed;
+    let on_words := has "words" parsed;
+    let on_bytes := has "bytes" parsed;
+    let shown    := match (on_lines, on_words, on_bytes) with
+      | (false, false, false) -> (true, true, true)
+      | other                 -> other;
+    let operands := parsed.operands;
+    let number   := list.size operands;
+    let data     := mut (vec.empty_in room ());
+    match number with
+      | 0 -> read_standard shown data
+      | _ -> files_from operands shown data empty false number
+  )
+
+let read_standard :
+  (bool, bool, bool) -> mut (vec u8) ->
+    exit / alloc, fail oom, io, log, state, diverge :=
+  | shown data -> match gather_input data with
+    | err cause -> (
+      let _ := print_error "count: input: ${reason cause}\n";
+      failure 1
+    )
+    | ok _ -> (
+      let sums := tally (vec.view data);
+      println (show_counts shown sums);
+      success
+    )
+
+let files_from :
+  list string -> (bool, bool, bool) -> mut (vec u8) -> scan -> bool -> u32 ->
+    exit / alloc, fail oom, fs.read, io, log, state, diverge :=
+  | files shown data total failed number -> match files with
+    | nil -> finished shown total failed number
+    | cons (path, rest) -> (
+      vec.truncate 0 data;
+      match fs.read_into path data with
+        | err cause -> (
+          let _ := print_error "count: ${path}: ${reason cause}\n";
+          files_from rest shown data total true number
+        )
+        | ok _ -> (
+          let sums := tally (vec.view data);
+          let line := show_counts shown sums;
+          println "${line} ${path}";
+          files_from rest shown data (plus total sums) failed number
+        )
+    )
+
+let finished :
+  (bool, bool, bool) -> scan -> bool -> u32 -> exit / alloc, fail oom, io, log :=
+  | shown total failed number -> match failed with
+    | true  -> failure 1
+    | false -> match 2 ≤ number with
+      | true  -> (
+        println "${show_counts shown total} total";
+        success
+      )
+      | false -> success
+
+// Count the bytes from left to right. A blank ends a word.
+let tally : ref (slice u8) -> scan :=
+  | data -> tally_at data (slice.len data) empty
+
+let tally_at : ref (slice u8) -> u32 -> scan -> scan :=
+  | data left state -> match left with
+    | 0 -> state
+    | n when 1 ≤ n ∧ n ≤ slice.len data -> (
+      let byte := data[slice.len data - n];
+      let next : scan := (
+        ..state,
+        lines := state.lines + match byte with
+          | 10 -> 1
+          | _  -> 0,
+        bytes := state.bytes + 1,
+      );
+      match is_blank byte with
+        | true  -> tally_at data (n - 1) (..next, in_word := false)
+        | false -> match next.in_word with
+          | true  -> tally_at data (n - 1) next
+          | false ->
+            tally_at data (n - 1) (..next, words := next.words + 1, in_word := true)
+    )
+    | _                                 -> state
+
+let is_blank : u8 -> bool :=
+  | byte -> match byte with
+    | 32 -> true
+    | 9  -> true
+    | 10 -> true
+    | 11 -> true
+    | 12 -> true
+    | 13 -> true
+    | _  -> false
+
+let plus : scan -> scan -> scan :=
+  | a b -> (
+    lines   := a.lines + b.lines,
+    words   := a.words + b.words,
+    bytes   := a.bytes + b.bytes,
+    in_word := false,
+  )
+
+let show_counts : (bool, bool, bool) -> scan -> string / alloc, fail oom :=
+  | (on_lines, on_words, on_bytes) sums -> (
+    let line := match on_lines with
+      | true  -> fmt.right 7 "${sums.lines}"
+      | false -> "";
+    let word := match on_words with
+      | true  -> " ${fmt.right 7 "${sums.words}"}"
+      | false -> "";
+    let byte := match on_bytes with
+      | true  -> " ${fmt.right 7 "${sums.bytes}"}"
+      | false -> "";
+    "${line}${word}${byte}"
+  )

@@ -1,0 +1,278 @@
+// todo: keep tasks in a text file, one task on each line.
+// A task line starts with [ ] or [x].
+let env.core.(
+  bool.(bool, false, true),
+  effect.(fail, log),
+  failure.(oom),
+  mem.(alloc, ref),
+  num.(u32, u64),
+  option.(none, option, some),
+  result.(err, ok, result),
+  text.(str, string),
+)
+let env.deps.cli.frame.(
+  argument, command, flag, found, group, interpret, leaf, operand, refuse, run, show,
+  spec, value_or,
+)
+let env.std.(
+  fs,
+  host.(
+    arguments, exit, failure, io_error, missing, print, print_error, reason, success
+  ),
+  io.(println),
+  list,
+  list.(cons, list, nil),
+  parse, text,
+)
+
+let default_file := "todo.txt"
+
+let file_flag : () -> flag / alloc, fail oom :=
+  | () -> (
+    flag (
+      name  := "file",
+      about := "the task file (default: todo.txt)",
+      takes := true,
+      short := some "f",
+    )
+  )
+
+let text_arg : () -> argument / alloc, fail oom :=
+  | () -> (argument (name := "text", about := "the task", needs := true, many := true,))
+
+let index_arg : () -> argument / alloc, fail oom :=
+  | () -> (
+    argument (
+      name  := "number",
+      about := "the task number",
+      needs := true,
+      many  := false,
+    )
+  )
+
+let root : () -> command / alloc, fail oom :=
+  | () -> (
+    let add_file := file_flag ();
+    let add_text := text_arg ();
+    let add : spec := (
+      name      := "add",
+      about     := "add a task",
+      version   := none,
+      options   := cons (add_file, nil),
+      arguments := cons (add_text, nil),
+    );
+    let list_file := file_flag ();
+    let list : spec := (
+      name      := "list",
+      about     := "show every task",
+      version   := none,
+      options   := cons (list_file, nil),
+      arguments := nil,
+    );
+    let done_file := file_flag ();
+    let done_arg  := index_arg ();
+    let done : spec := (
+      name      := "done",
+      about     := "mark a task as done",
+      version   := none,
+      options   := cons (done_file, nil),
+      arguments := cons (done_arg,  nil),
+    );
+    let remove_file := file_flag ();
+    let remove_arg  := index_arg ();
+    let remove : spec := (
+      name      := "remove",
+      about     := "delete a task",
+      version   := none,
+      options   := cons (remove_file, nil),
+      arguments := cons (remove_arg,  nil),
+    );
+    let top : spec := (
+      name      := "todo",
+      about     := "keep tasks in a text file",
+      version   := some "0.1.0",
+      options   := nil,
+      arguments := nil,
+    );
+    let last     := cons (leaf remove, nil);
+    let tail     := cons (leaf done,   last);
+    let more     := cons (leaf list,   tail);
+    let children := cons (leaf add,    more);
+    group (top, children)
+  )
+
+let main :=
+  | () -> (
+    let program := root ();
+    let args    := arguments ();
+    match interpret program args with
+      | show answer -> (
+        let _ := print answer;
+        success
+      )
+      | refuse why  -> (
+        let _ := print_error why;
+        failure 2
+      )
+      | run (path := path, found := found) -> dispatch path found
+  )
+
+let dispatch :
+  list string -> found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | path parsed -> match path with
+    | cons (name, nil) -> route name parsed
+    | _ -> (
+      println "todo: no command";
+      failure 2
+    )
+
+let route : string -> found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | name parsed -> match text.equal (string.view name) "add" with
+    | true  -> do_add parsed
+    | false -> route_more name parsed
+
+let route_more :
+  string -> found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | name parsed -> match text.equal (string.view name) "list" with
+    | true  -> do_list parsed
+    | false -> route_last name parsed
+
+let route_last :
+  string -> found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | name parsed -> match text.equal (string.view name) "done" with
+    | true  -> do_mark true parsed
+    | false -> match text.equal (string.view name) "remove" with
+      | true  -> do_mark false parsed
+      | false -> (
+        println "todo: no such command";
+        failure 2
+      )
+
+// The file that the options name, or todo.txt.
+let file_of : ref found -> string / alloc, fail oom :=
+  | parsed -> value_or "file" default_file parsed
+
+let do_add : found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | parsed -> (
+    let path     := file_of parsed;
+    let operands := parsed.operands;
+    let words    := text.join " " (ref operands);
+    match load path with
+      | err cause -> fail_io path cause
+      | ok lines  -> (
+        let task := "[ ] ${words}";
+        let next := list.append (cons (task, nil)) lines;
+        match save path next with
+          | ok _      -> success
+          | err cause -> fail_io path cause
+      )
+  )
+
+let do_list : found -> exit / alloc, fail oom, fs.read, io, log :=
+  | parsed -> (
+    let path := file_of parsed;
+    match load path with
+      | err cause -> fail_io path cause
+      | ok lines  -> (
+        show_lines lines;
+        success
+      )
+  )
+
+let do_mark : bool -> found -> exit / alloc, fail oom, fs.read, fs.write, io, log :=
+  | finished parsed -> (
+    let path := file_of parsed;
+    match number_of parsed with
+      | none   -> (
+        println "todo: ${pick finished} needs a task number";
+        failure 2
+      )
+      | some n -> match load path with
+        | err cause -> fail_io path cause
+        | ok lines  -> (
+          let changed := match finished with
+            | true  -> done_at n lines
+            | false -> remove_at n lines;
+          match save path changed with
+            | ok _      -> success
+            | err cause -> fail_io path cause
+        )
+  )
+
+let pick : bool -> str :=
+  | finished -> match finished with
+    | true  -> "done"
+    | false -> "remove"
+
+let number_of : ref found -> option u64 / alloc, fail oom :=
+  | parsed -> match operand 0 parsed with
+    | none -> none
+    | some word -> match parse.natural 4294967295 (string.view word) with
+      | ok n  -> some n
+      | err _ -> none
+
+// Every line of the file, or none if it is missing.
+let load : ref string -> result (list string) io_error / alloc, fail oom, fs.read :=
+  | path -> match fs.read_to_string path with
+    | err missing -> ok nil
+    | err cause   -> err cause
+    | ok source   -> ok (lines_of source)
+
+let lines_of : string -> list string / alloc, fail oom :=
+  | source -> (
+    let found := text.lines (
+      | made line -> cons ("${line}", made)
+    ) nil (string.view source);
+    list.reverse found
+  )
+
+let save :
+  ref string -> list string -> result () io_error / alloc, fail oom, fs.write :=
+  | path lines -> (
+    let body := match list.size lines with
+      | 0 -> ""
+      | _ -> (
+        let joined := text.join "\n" (ref lines);
+        "${joined}\n"
+      );
+    fs.write_text path body
+  )
+
+let fail_io : ref string -> io_error -> exit / alloc, fail oom, io, log :=
+  | path cause -> (
+    let _ := print_error "todo: ${string.view path}: ${reason cause}\n";
+    failure 1
+  )
+
+let show_lines : list string -> () / alloc, fail oom, log :=
+  | lines -> (
+    let _ := list.look show_line 0 lines;
+    ()
+  )
+
+let show_line : u32 -> ref string -> u32 / alloc, fail oom, log :=
+  | i line -> (
+    println "${i + 1}. ${line}";
+    i + 1
+  )
+
+let done_at : u64 -> list string -> list string / alloc, fail oom :=
+  | n lines -> match lines with
+    | nil -> nil
+    | cons (line, rest) -> match n with
+      | 1            -> cons (mark_done line, rest)
+      | _ when 2 ≤ n -> cons (line, done_at (n - 1) rest)
+      | _            -> cons (line, rest)
+
+let remove_at : u64 -> list string -> list string / alloc, fail oom :=
+  | n lines -> match lines with
+    | nil -> nil
+    | cons (line, rest) -> match n with
+      | 1            -> rest
+      | _ when 2 ≤ n -> cons (line, remove_at (n - 1) rest)
+      | _            -> cons (line, rest)
+
+let mark_done : string -> string / alloc, fail oom :=
+  | line -> match text.drop_start "[ ] " (string.view line) with
+    | some rest -> "[x] ${rest}"
+    | none      -> "${line}"

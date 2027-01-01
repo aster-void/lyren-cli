@@ -16,8 +16,10 @@ let steps   := [
 
 let {pub} root := workspace (
   members := [
-    member (name := "cli", path := "cli"),
-    member (name := "app", path := "app"),
+    member (name := "cli",   path := "cli"),
+    member (name := "app",   path := "app"),
+    member (name := "count", path := "examples/count"),
+    member (name := "todo",  path := "examples/todo"),
   ],
   profiles := [dev, profile (name := "release", backend := native)],
   tasks    := [task (name := "check", after := steps), ..steps],

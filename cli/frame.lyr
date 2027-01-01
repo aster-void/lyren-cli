@@ -121,7 +121,32 @@ let interpret_child :
       | true  -> execute node root_name path (cons (word, rest))
       | false -> match child_named node (string.view view) with
         | some child -> descend root child root_name word rest path
-        | none       -> execute node root_name path (cons (word, rest))
+        | none       -> execute_or_help node root_name path word rest
+  )
+
+// An option that is not a subcommand may ask for help anywhere before --.
+let execute_or_help :
+  ref command -> str -> list string -> string -> list string ->
+    outcome / alloc, fail oom :=
+  | node root_name path word rest -> (
+    let all := cons (word, rest);
+    match has_help all with
+      | true  -> show (node_help node (display_names root_name path))
+      | false -> execute node root_name path all
+  )
+
+let has_help : ref (list string) -> bool :=
+  | args -> help_in args
+
+let help_in : ref (list string) -> bool :=
+  | nil -> false
+  | (cons (word, rest)) -> (
+    let word := string.view word;
+    match text.equal word "--" with
+      | true  -> false
+      | false -> match is_help word with
+        | true  -> true
+        | false -> help_in rest
   )
 
 let descend :
@@ -346,6 +371,12 @@ let value_in : str -> ref (list (string, string)) -> option string / alloc, fail
   | name (cons ((key, value), rest)) -> match text.equal (string.view key) name with
     | true  -> some "${value}"
     | false -> value_in name rest
+
+// The value of an option, or another text if it was not given.
+let {pub} value_or : str -> str -> ref found -> string / alloc, fail oom :=
+  | name other parsed -> match value_of name parsed with
+    | some value -> value
+    | none       -> "${other}"
 
 // Whether the option was given, including a switch.
 let {pub} has : str -> ref found -> bool :=

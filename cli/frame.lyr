@@ -1,0 +1,414 @@
+// env.std.cli: commands, options and arguments of a command line program.
+//
+// A program describes its command line as a value. interpret reads the
+// arguments and says what to do: run with the parsed options, show a text
+// that the program asked for (help or the version), or show a refusal.
+//
+// The spec stays borrowed through every call, so one spec serves many parses
+// and many help texts.
+let env.core.(
+  bool.(bool, false, true),
+  effect.(fail),
+  failure.(oom),
+  mem.(alloc, ref),
+  num.(u32),
+  option.(none, option, some),
+  result.(err, ok, result),
+  text.(str, string),
+)
+let env.std.(list, list.(cons, list, nil), text)
+
+// One option that a command knows.
+let {pub} flag := (
+  name  : string,
+  about : string,
+  takes : bool,
+  short : option string,
+)
+
+// One value that a command takes by its place.
+let {pub} argument := (
+  name  : string,
+  about : string,
+  needs : bool,
+  many  : bool,
+)
+
+// A command line that a program accepts.
+let {pub} spec := (
+  name      : string,
+  about     : string,
+  version   : option string,
+  options   : list flag,
+  arguments : list argument,
+)
+
+// What the arguments say: each option with its value (empty for a switch)
+// and the values that take no option.
+let {pub} found := (
+  options  : list (string, string),
+  operands : list string,
+)
+
+// What is wrong with the arguments.
+let {pub} problem := (
+  | unknown     string
+  | no_value    string
+  | extra_value string
+  | needs       string
+  | too_many    string
+)
+
+// What interpret tells the program to do.
+let {pub} outcome := (
+  | run    found
+  | show   string
+  | refuse string
+)
+
+// Read the arguments as the spec says. --help, -h, --version and -V before
+// the separator -- come back as show.
+let {pub} interpret : ref spec -> list string -> outcome / alloc, fail oom :=
+  | app arguments -> match early app arguments with
+    | some answer -> show answer
+    | none -> match parse app arguments with
+      | ok parsed -> run parsed
+      | err flaw  -> (
+        let name   := name_of app;
+        let reason := message flaw;
+        let line   := usage app;
+        refuse "${name}: ${reason}\n${line}\n"
+      )
+
+let name_of : ref spec -> str :=
+  | (name := name, about := _, version := _, options := _, arguments := _) ->
+    string.view name
+
+// The first request for help or the version that stands before --.
+let early : ref spec -> ref (list string) -> option string / alloc, fail oom :=
+  | app args -> before_dash app args
+
+let before_dash : ref spec -> ref (list string) -> option string / alloc, fail oom :=
+  | app args -> match args with
+    | nil -> none
+    | cons (word, rest) -> (
+      let word := string.view word;
+      match text.equal word "--" with
+        | true  -> none
+        | false -> match early_answer app word with
+          | some answer -> some answer
+          | none        -> before_dash app rest
+    )
+
+let early_answer : ref spec -> str -> option string / alloc, fail oom :=
+  | app word -> match is_help word with
+    | true  -> some (help app)
+    | false -> match is_version word with
+      | true  -> version_line app
+      | false -> none
+
+let is_help : str -> bool :=
+  | word -> match text.equal word "--help" with
+    | true  -> true
+    | false -> text.equal word "-h"
+
+let is_version : str -> bool :=
+  | word -> match text.equal word "--version" with
+    | true  -> true
+    | false -> text.equal word "-V"
+
+let version_line : ref spec -> option string / alloc, fail oom :=
+  | app -> (
+    let (name := name, about := _, version := version, options := _, arguments := _) :=
+      app;
+    match version with
+      | none   -> none
+      | some v -> some "${name} ${v}\n"
+  )
+
+// Read the arguments. A flaw at the first wrong argument is the answer.
+let {pub} parse : ref spec -> list string -> result found problem / alloc, fail oom :=
+  | app arguments -> walked app arguments nil nil still_options
+
+// Whether the remaining arguments are still options or only values.
+let mode := (
+  | still_options
+  | only_operands
+)
+
+let walked :
+  ref spec -> list string -> list (string, string) -> list string -> mode ->
+    result found problem / alloc, fail oom :=
+  | app nil options operands _ ->
+    checked app (options := list.reverse options, operands := list.reverse operands,)
+  | app (cons (word, rest)) options operands only_operands -> (
+    let word := string.view word;
+    walked app rest options (cons ("${word}", operands)) only_operands
+  )
+  | app (cons (word, rest)) options operands still_options -> (
+    let word := string.view word;
+    match text.equal word "--" with
+      | true  -> walked app rest options operands only_operands
+      | false -> match option_word word with
+        | none -> walked app rest options (cons ("${word}", operands)) still_options
+        | some (name, value) -> take app name value rest options operands
+  )
+
+let option_word : str -> option (str, option str) :=
+  | word -> match text.drop_start "--" word with
+    | some body -> some (split_value body)
+    | none -> match text.drop_start "-" word with
+      | some body when 0 < str.len body -> some (split_value body)
+      | _                               -> none
+
+let split_value : str -> (str, option str) :=
+  | body -> match text.cut "=" body with
+    | some (name, value) -> (name, some value)
+    | none               -> (body, none)
+
+let take :
+  ref spec -> str -> option str -> list string -> list (string, string) ->
+    list string -> result found problem / alloc, fail oom :=
+  | app name value rest options operands -> match find_flag app name with
+    | none -> err (unknown "${name}")
+    | some flag -> match flag.takes with
+      | true  -> take_value app flag value rest options operands
+      | false -> match value with
+        | some _ -> err (extra_value "${flag.name}")
+        | none   ->
+          walked app rest (cons ((flag.name, ""), options)) operands still_options
+
+let take_value :
+  ref spec -> flag -> option str -> list string -> list (string, string) ->
+    list string -> result found problem / alloc, fail oom :=
+  | app flag value rest options operands -> match value with
+    | some given ->
+      walked app rest (cons ((flag.name, "${given}"), options)) operands still_options
+    | none -> match rest with
+      | nil -> err (no_value "${flag.name}")
+      | cons (next, later) ->
+        walked app later (cons ((flag.name, "${next}"), options)) operands still_options
+
+let find_flag : ref spec -> str -> option flag / alloc, fail oom :=
+  | app wanted -> (
+    let (name := _, about := _, version := _, options := flags, arguments := _) := app;
+    match named_flag flags wanted with
+      | some f -> some f
+      | none   -> short_flag flags wanted
+  )
+
+let named_flag : ref (list flag) -> str -> option flag / alloc, fail oom :=
+  | flags wanted -> named_from flags wanted
+
+let named_from : ref (list flag) -> str -> option flag / alloc, fail oom :=
+  | nil _ -> none
+  | (cons (f, rest)) wanted -> match flag_named f wanted with
+    | true  -> some (flag_of f)
+    | false -> named_from rest wanted
+
+let short_flag : ref (list flag) -> str -> option flag / alloc, fail oom :=
+  | flags wanted -> short_from flags wanted
+
+let short_from : ref (list flag) -> str -> option flag / alloc, fail oom :=
+  | nil _ -> none
+  | (cons (f, rest)) wanted -> match short_is f wanted with
+    | true  -> some (flag_of f)
+    | false -> short_from rest wanted
+
+let flag_named : ref flag -> str -> bool :=
+  | (name := name, about := _, takes := _, short := _) wanted ->
+    text.equal (string.view name) wanted
+
+let short_is : ref flag -> str -> bool :=
+  | (name := _, about := _, takes := _, short := short) wanted -> match short with
+    | none   -> false
+    | some s -> text.equal (string.view s) wanted
+
+let flag_of : ref flag -> flag / alloc, fail oom :=
+  | f -> (
+    let short := match ref f.short with
+      | none   -> none
+      | some s -> some "${s}";
+    (name := "${f.name}", about := "${f.about}", takes := f.takes, short := short)
+  )
+
+// Check how many values stand in the places that the command names.
+let checked : ref spec -> found -> result found problem / alloc, fail oom :=
+  | app parsed -> (
+    let (name := _, about := _, version := _, options := _, arguments := args) := app;
+    let need := count_needs args;
+    let have := count_operands parsed.operands;
+    match have < need with
+      | true  -> err (needs "${required_name have args}")
+      | false -> match any_many args with
+        | true  -> ok parsed
+        | false -> match count_args args < have with
+          | true  -> err (too_many "${nth need parsed.operands}")
+          | false -> ok parsed
+  )
+
+let count_operands : ref (list string) -> u32 :=
+  | operands -> list.look (| n _ -> n + 1) 0 operands
+
+let count_needs : ref (list argument) -> u32 :=
+  | args -> list.look need_of 0 args
+
+let need_of : u32 -> ref argument -> u32 :=
+  | n a -> match a.needs with
+    | true  -> n + 1
+    | false -> n
+
+let count_args : ref (list argument) -> u32 :=
+  | args -> list.look (| n _ -> n + 1) 0 args
+
+let any_many : ref (list argument) -> bool :=
+  | args -> list.any (| a -> a.many) args
+
+let required_name : u32 -> ref (list argument) -> string / alloc, fail oom :=
+  | _ nil -> ""
+  | n (cons (a, rest)) -> match a.needs with
+    | true  -> match n with
+      | 0 -> "${a.name}"
+      | _ -> required_name (n - 1) rest
+    | false -> required_name n rest
+
+let nth : u32 -> ref (list string) -> string / alloc, fail oom :=
+  | _ nil            -> ""
+  | 0 (cons (x, _))  -> "${x}"
+  | n (cons (_, xs)) -> nth (n - 1) xs
+
+// What an option or a place says in words, for a line behind the name.
+let {pub} message : problem -> string / alloc, fail oom :=
+  | unknown name     -> "no option --${name}"
+  | no_value name    -> "option --${name} needs a value"
+  | extra_value name -> "option --${name} takes no value"
+  | needs name       -> "missing argument <${name}>"
+  | too_many word    -> "unexpected argument '${word}'"
+
+// The value of an option, or none if it was not given. A switch has "".
+let {pub} value_of : str -> ref found -> option string / alloc, fail oom :=
+  | name parsed -> (
+    let (options := options, operands := _) := parsed;
+    value_in name options
+  )
+
+let value_in : str -> ref (list (string, string)) -> option string / alloc, fail oom :=
+  | _ nil -> none
+  | name (cons ((key, value), rest)) -> match text.equal (string.view key) name with
+    | true  -> some "${value}"
+    | false -> value_in name rest
+
+// Whether the option was given, including a switch.
+let {pub} has : str -> ref found -> bool :=
+  | name parsed -> (
+    let (options := options, operands := _) := parsed;
+    has_in name options
+  )
+
+let has_in : str -> ref (list (string, string)) -> bool :=
+  | _ nil -> false
+  | name (cons ((key, _), rest)) -> match text.equal (string.view key) name with
+    | true  -> true
+    | false -> has_in name rest
+
+// The n-th value that took no option.
+let {pub} operand : u32 -> ref found -> option string / alloc, fail oom :=
+  | n parsed -> (
+    let (options := _, operands := operands) := parsed;
+    match list.at n operands with
+      | none      -> none
+      | some item -> some "${item}"
+  )
+
+// One line that shows the shapes of the arguments.
+let {pub} usage : ref spec -> string / alloc, fail oom :=
+  | (name := name, about := _, version := _, options := flags, arguments := args) -> (
+    let shown_flags  := options_part flags;
+    let shown_places := arguments_part args;
+    "Usage: ${name}${shown_flags}${shown_places}"
+  )
+
+let options_part : ref (list flag) -> string / alloc, fail oom :=
+  | flags -> match flags with
+    | nil -> ""
+    | _   -> " [OPTIONS]"
+
+let arguments_part : ref (list argument) -> string / alloc, fail oom :=
+  | args -> list.look (| made a -> "${made} ${argument_usage a}") "" args
+
+let argument_usage : ref argument -> string / alloc, fail oom :=
+  | a -> match a.needs with
+    | true  -> match a.many with
+      | true  -> "<${a.name}>..."
+      | false -> "<${a.name}>"
+    | false -> match a.many with
+      | true  -> "[${a.name}]..."
+      | false -> "[${a.name}]"
+
+// The help text, with a line that ends in a newline.
+let {pub} help : ref spec -> string / alloc, fail oom :=
+  | app -> (
+    let lines := help_lines app;
+    "${text.join "\n" (ref lines)}\n"
+  )
+
+let help_lines : ref spec -> list string / alloc, fail oom :=
+  | app -> (
+    let (
+      name      := name,
+      about     := about,
+      version   := version,
+      options   := flags,
+      arguments := args
+    ) := app;
+    let head           := cons ("${name} - ${about}", cons ("", cons (usage app, nil)));
+    let option_lines   := option_section flags version;
+    let argument_lines := argument_section args;
+    list.append argument_lines (list.append option_lines head)
+  )
+
+let option_section :
+  ref (list flag) -> ref (option string) -> list string / alloc, fail oom :=
+  | flags version -> (
+    let heading : list string := cons ("", cons ("Options:", nil));
+    list.append (builtin_section version) (list.append (flag_lines flags) heading)
+  )
+
+let flag_lines : ref (list flag) -> list string / alloc, fail oom :=
+  | flags -> list.reverse (list.look (| made f -> cons (option_line f, made)) nil flags)
+
+let builtin_section : ref (option string) -> list string / alloc, fail oom :=
+  | version -> cons (
+    "  -h, --help  show this help",
+    match version with
+      | none   -> nil
+      | some _ -> cons ("      --version  show the version", nil)
+  )
+
+let option_line : ref flag -> string / alloc, fail oom :=
+  | f -> (
+    let prefix := match ref f.short with
+      | some s -> "  -${s}, --"
+      | none   -> "      --";
+    let value := match f.takes with
+      | true  -> " <value>"
+      | false -> "";
+    "${prefix}${f.name}${value}  ${f.about}"
+  )
+
+let argument_section : ref (list argument) -> list string / alloc, fail oom :=
+  | args -> match args with
+    | nil -> nil
+    | _   -> (
+      let heading : list string := cons ("", cons ("Arguments:", nil));
+      list.append (argument_lines args) heading
+    )
+
+let argument_lines : ref (list argument) -> list string / alloc, fail oom :=
+  | args -> list.reverse (list.look argument_line_step nil args)
+
+let argument_line_step : list string -> ref argument -> list string / alloc, fail oom :=
+  | made a -> cons (argument_line a, made)
+
+let argument_line : ref argument -> string / alloc, fail oom :=
+  | a -> "  ${a.name}  ${a.about}"

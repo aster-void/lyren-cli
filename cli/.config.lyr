@@ -1,0 +1,9 @@
+let env.std.build.(full, lib, package)
+
+// The command line framework is a library in the full dialect.
+let {pub} frame   := lib (name := "frame")
+
+let {pub} project := package (
+  targets := [frame],
+  dialect := full,
+)

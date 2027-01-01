@@ -1,0 +1,8 @@
+let env.std.build.(binary, external, package)
+
+let frame := external (package := "cli", name := "frame")
+
+// The demo app package: the binary //app:main, built from main.lyr.
+let {pub} app := package (
+  targets := [binary (name := "main", deps := [frame])],
+)

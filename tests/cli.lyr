@@ -1,0 +1,106 @@
+// What env.std.cli says for the command line of note.
+let env.core.(
+  bool.(bool, false, true),
+  effect.(fail),
+  failure.(oom),
+  mem.(alloc, ref),
+  option.(none, option, some),
+  result.(err, ok),
+  text.(str, string),
+)
+let env.deps.cli.frame.(
+  argument, flag, found, has, interpret, message, operand, parse, refuse, run, show,
+  spec, value_of,
+)
+let env.std.(list.(cons, list, nil), testing.(expect, it, suite), text)
+
+let app : () -> spec / alloc, fail oom :=
+  | () -> (
+    let verbose := flag (
+      name  := "verbose",
+      about := "say more",
+      takes := false,
+      short := some "v"
+    );
+    let tag := flag (name := "tag", about := "a tag", takes := true, short := some "t");
+    (
+      name      := "note",
+      about     := "take notes",
+      version   := some "1.2.3",
+      options   := cons (verbose, cons (tag, nil)),
+      arguments := cons (
+        argument (name := "text", about := "the note", needs := true, many := true),
+        nil
+      ),
+    )
+  )
+
+let main :=
+  | () -> with suite
+    with it "reads a setting after ="
+      expect (
+        outcome_text (words "--tag=x hello")
+      ) "tag=some x first=some hello loud=false"
+    with it "reads a short name and its next argument"
+      expect (
+        outcome_text (words "-t work --verbose hi")
+      ) "tag=some work first=some hi loud=true"
+    with it "keeps the text after the first ="
+      expect (
+        outcome_text (words "--tag=a=b hi")
+      ) "tag=some a=b first=some hi loud=false"
+    with it "takes every argument after -- as a value"
+      expect (outcome_text (words "hi -- --tag")) "tag=none first=some hi loud=false"
+    with it "refuses an option that no one knows"
+      expect (outcome_text (words "--bogus hi")) "err no option --bogus"
+    with it "refuses a setting without its value"
+      expect (outcome_text (words "--tag")) "err option --tag needs a value"
+    with it "refuses a switch with a value"
+      expect (
+        outcome_text (words "--verbose=1 hi")
+      ) "err option --verbose takes no value"
+    with it "refuses a missing argument"
+      expect (outcome_text nil) "err missing argument <text>"
+    with it "shows the help for --help"
+      expect (
+        outcome_of (words "--help")
+      ) "show note - take notes\n\nUsage: note [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -t, --tag <value>  a tag\n  -h, --help  show this help\n      --version  show the version\n\nArguments:\n  text  the note\n"
+    with it "shows the version for --version"
+      expect (outcome_of (words "--version")) "show note 1.2.3\n"
+    with it "refuses a bad argument through interpret"
+      expect (
+        outcome_of (words "--bogus hi")
+      ) "refuse note: no option --bogus\nUsage: note [OPTIONS] <text>...\n"
+
+// The arguments of a case, split at the spaces.
+let words : str -> list string / alloc, fail oom :=
+  | line -> text.parts " " line
+
+let outcome_text : list string -> string / alloc, fail oom :=
+  | args -> match parse (app ()) args with
+    | ok parsed -> parsed_text parsed
+    | err flaw  -> "err ${message flaw}"
+
+let outcome_of : list string -> string / alloc, fail oom :=
+  | args -> match interpret (app ()) args with
+    | show text   -> "show ${text}"
+    | refuse text -> "refuse ${text}"
+    | run parsed  -> parsed_text parsed
+
+let parsed_text : ref found -> string / alloc, fail oom :=
+  | parsed -> (
+    let tag   := value_of "tag" parsed;
+    let first := operand 0 parsed;
+    let loud  := has "verbose" parsed;
+    "tag=${some_text tag} first=${some_text first} loud=${bool_text loud}"
+  )
+
+let some_text : ref (option string) -> string / alloc, fail oom :=
+  | found -> match found with
+    | none       -> "none"
+    | some value -> "some ${value}"
+
+let bool_text : bool -> string / alloc, fail oom :=
+  | flag -> match flag with
+    | true  -> "true"
+    | false -> "false"

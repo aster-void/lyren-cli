@@ -1,0 +1,86 @@
+// note: write one line with optional tags. The command line is described
+// as a value, and cli.interpret reads it and says what to do next.
+let env.core.(
+  bool.(false, true),
+  effect.(fail, log),
+  failure.(oom),
+  mem.(alloc, ref),
+  option.(none, some),
+)
+let env.deps.cli.frame.(
+  argument, flag, found, has, interpret, refuse, run, show, spec, value_of,
+)
+let env.std.(
+  host.(arguments, failure, success),
+  io.(print, println),
+  list,
+  list.(cons, list, nil),
+  text,
+)
+
+// The command line of the program. A value of the top level has no effects,
+// so this is a function: making strings allocates.
+let app : () -> spec / alloc, fail oom :=
+  | () -> (
+    let loud := flag (
+      name  := "loud",
+      about := "write with an exclamation mark",
+      takes := false,
+      short := some "l"
+    );
+    let tag := flag (
+      name  := "tag",
+      about := "a tag for the line",
+      takes := true,
+      short := some "t"
+    );
+    (
+      name      := "note",
+      about     := "write a line with optional tags",
+      version   := some "0.1.0",
+      options   := cons (loud, cons (tag, nil)),
+      arguments := cons (
+        argument (
+          name  := "text",
+          about := "the words to write",
+          needs := true,
+          many  := true
+        ),
+        nil
+      ),
+    )
+  )
+
+let main :=
+  | () -> (
+    let program := app ();
+    let words   := arguments ();
+    match interpret program words with
+      | show answer   -> (
+        print answer;
+        success
+      )
+      | refuse reason -> (
+        print reason;
+        failure 2
+      )
+      | run parsed    -> (
+        write parsed;
+        success
+      )
+  )
+
+let write : found -> () / alloc, fail oom, log :=
+  | parsed -> (
+    let loud     := has "loud" parsed;
+    let tag      := value_of "tag" parsed;
+    let operands := parsed.operands;
+    let words    := list.map (| word -> "${word}") operands;
+    let body     := text.join " " (ref words);
+    let marked   := match loud with
+      | true  -> "${body}!"
+      | false -> body;
+    match tag with
+      | none      -> println marked
+      | some name -> println "#${name} ${marked}"
+  )

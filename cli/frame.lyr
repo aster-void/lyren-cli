@@ -1,10 +1,11 @@
 // env.std.cli: commands, options and arguments of a command line program.
 //
-// A program describes its command line as a value. interpret reads the
-// arguments and says what to do: run with the parsed options, show a text
-// that the program asked for (help or the version), or show a refusal.
+// A program describes its command line as a tree of values. interpret reads
+// the arguments and says what to do: run the command that the arguments
+// reached, show a text that the program asked for (help or the version), or
+// show a refusal.
 //
-// The spec stays borrowed through every call, so one spec serves many parses
+// The tree stays borrowed through every call, so one tree serves many parses
 // and many help texts.
 let env.core.(
   bool.(bool, false, true),
@@ -34,7 +35,7 @@ let {pub} argument := (
   many  : bool,
 )
 
-// A command line that a program accepts.
+// One command: its flags, the values that take no flag, and the texts.
 let {pub} spec := (
   name      : string,
   about     : string,
@@ -59,53 +60,110 @@ let {pub} problem := (
   | too_many    string
 )
 
+// The command that the arguments chose and what its arguments say.
+let {pub} call := (
+  path  : list string,
+  found : found,
+)
+
+// A command that runs by itself or one that holds subcommands.
+let {pub} command := (
+  | leaf  spec
+  | group (spec, list command)
+)
+
 // What interpret tells the program to do.
 let {pub} outcome := (
-  | run    found
+  | run    call
   | show   string
   | refuse string
 )
 
-// Read the arguments as the spec says. --help, -h, --version and -V before
-// the separator -- come back as show.
-let {pub} interpret : ref spec -> list string -> outcome / alloc, fail oom :=
-  | app arguments -> match early app arguments with
-    | some answer -> show answer
-    | none -> match parse app arguments with
-      | ok parsed -> run parsed
-      | err flaw  -> (
-        let name   := name_of app;
+// Read the arguments as the tree says. The first words choose a command,
+// and the rest belong to it. --help, -h, --version and -V before the
+// separator -- come back as show.
+let {pub} interpret : ref command -> list string -> outcome / alloc, fail oom :=
+  | root arguments -> (
+    let spec := command_spec root;
+    let name := spec_name spec;
+    interpret_at root root name nil arguments
+  )
+
+let interpret_at :
+  ref command -> ref command -> str -> list string -> list string ->
+    outcome / alloc, fail oom :=
+  | root node root_name path arguments -> match arguments with
+    | nil               -> execute node root_name path nil
+    | cons (word, rest) -> interpret_word root node root_name word rest path
+
+let interpret_word :
+  ref command -> ref command -> str -> string -> list string -> list string ->
+    outcome / alloc, fail oom :=
+  | root node root_name word rest path -> match is_help (string.view word) with
+    | true  -> show (node_help node (display_names root_name path))
+    | false -> interpret_word_more root node root_name word rest path
+
+let interpret_word_more :
+  ref command -> ref command -> str -> string -> list string -> list string ->
+    outcome / alloc, fail oom :=
+  | root node root_name word rest path -> match is_version (string.view word) with
+    | true  -> match root_version root root_name with
+      | some answer -> answer
+      | none        -> interpret_child root node root_name word rest path
+    | false -> interpret_child root node root_name word rest path
+
+let interpret_child :
+  ref command -> ref command -> str -> string -> list string -> list string ->
+    outcome / alloc, fail oom :=
+  | root node root_name word rest path -> (
+    let view := "${word}";
+    match text.equal (string.view view) "--" with
+      | true  -> execute node root_name path (cons (word, rest))
+      | false -> match child_named node (string.view view) with
+        | some child -> descend root child root_name word rest path
+        | none       -> execute node root_name path (cons (word, rest))
+  )
+
+let descend :
+  ref command -> ref command -> str -> string -> list string -> list string ->
+    outcome / alloc, fail oom :=
+  | root child root_name word rest path ->
+    interpret_at root child root_name (cons ("${word}", path)) rest
+
+// Run the command that the arguments reached, or say what is wrong.
+let execute :
+  ref command -> str -> list string -> list string -> outcome / alloc, fail oom :=
+  | node root_name path arguments -> (
+    let spec := command_spec node;
+    match parse spec arguments with
+      | ok found -> (
+        let subpath := list.reverse path;
+        run (path := subpath, found := found)
+      )
+      | err flaw -> (
+        let shown  := display_names root_name path;
+        let name   := text.join " " (ref shown);
         let reason := message flaw;
-        let line   := usage app;
+        let line   := usage_named shown spec;
         refuse "${name}: ${reason}\n${line}\n"
       )
+  )
 
-let name_of : ref spec -> str :=
-  | (name := name, about := _, version := _, options := _, arguments := _) ->
-    string.view name
+// The name of the program followed by the subcommands of the path.
+let display_names : str -> ref (list string) -> list string / alloc, fail oom :=
+  | root_name path -> (
+    let rest := list.look (| done word -> cons ("${word}", done)) nil path;
+    cons ("${root_name}", rest)
+  )
 
-// The first request for help or the version that stands before --.
-let early : ref spec -> ref (list string) -> option string / alloc, fail oom :=
-  | app args -> before_dash app args
-
-let before_dash : ref spec -> ref (list string) -> option string / alloc, fail oom :=
-  | app args -> match args with
-    | nil -> none
-    | cons (word, rest) -> (
-      let word := string.view word;
-      match text.equal word "--" with
-        | true  -> none
-        | false -> match early_answer app word with
-          | some answer -> some answer
-          | none        -> before_dash app rest
-    )
-
-let early_answer : ref spec -> str -> option string / alloc, fail oom :=
-  | app word -> match is_help word with
-    | true  -> some (help app)
-    | false -> match is_version word with
-      | true  -> version_line app
-      | false -> none
+// The version of the root command, as a text to show.
+let root_version : ref command -> str -> option outcome / alloc, fail oom :=
+  | root root_name -> (
+    let spec := command_spec root;
+    match ref spec.version with
+      | none         -> none
+      | some version -> some (show "${root_name} ${version}\n")
+  )
 
 let is_help : str -> bool :=
   | word -> match text.equal word "--help" with
@@ -116,15 +174,6 @@ let is_version : str -> bool :=
   | word -> match text.equal word "--version" with
     | true  -> true
     | false -> text.equal word "-V"
-
-let version_line : ref spec -> option string / alloc, fail oom :=
-  | app -> (
-    let (name := name, about := _, version := version, options := _, arguments := _) :=
-      app;
-    match version with
-      | none   -> none
-      | some v -> some "${name} ${v}\n"
-  )
 
 // Read the arguments. A flaw at the first wrong argument is the answer.
 let {pub} parse : ref spec -> list string -> result found problem / alloc, fail oom :=
@@ -322,7 +371,17 @@ let {pub} operand : u32 -> ref found -> option string / alloc, fail oom :=
 
 // One line that shows the shapes of the arguments.
 let {pub} usage : ref spec -> string / alloc, fail oom :=
-  | (name := name, about := _, version := _, options := flags, arguments := args) -> (
+  | spec -> (
+    let name := spec_name spec;
+    let path := cons ("${name}", nil);
+    usage_named path spec
+  )
+
+let usage_named : ref (list string) -> ref spec -> string / alloc, fail oom :=
+  | path spec -> (
+    let name := text.join " " path;
+    let (name := _, about := _, version := _, options := flags, arguments := args) :=
+      spec;
     let shown_flags  := options_part flags;
     let shown_places := arguments_part args;
     "Usage: ${name}${shown_flags}${shown_places}"
@@ -347,24 +406,92 @@ let argument_usage : ref argument -> string / alloc, fail oom :=
 
 // The help text, with a line that ends in a newline.
 let {pub} help : ref spec -> string / alloc, fail oom :=
-  | app -> (
-    let lines := help_lines app;
+  | spec -> (
+    let name := spec_name spec;
+    let path := cons ("${name}", nil);
+    help_named path spec nil
+  )
+
+// The help of the command at a path of subcommand names, or none when no
+// command has that path.
+let {pub} help_of :
+  ref command -> ref (list string) -> option string / alloc, fail oom :=
+  | root names -> (
+    let root_name := spec_name (command_spec root);
+    help_under root root_name nil names
+  )
+
+let help_under :
+  ref command -> str -> list string -> ref (list string) ->
+    option string / alloc, fail oom :=
+  | node root_name path names -> match names with
+    | nil -> some (node_help node (display_names root_name path))
+    | cons (name, rest) -> match child_named node (string.view name) with
+      | some child -> help_under child root_name (cons ("${name}", path)) rest
+      | none       -> none
+
+let node_help : ref command -> list string -> string / alloc, fail oom :=
+  | node path -> match node with
+    | leaf spec -> help_named path spec nil
+    | group (spec, children) -> (
+      let summaries := child_summaries children;
+      help_named path spec summaries
+    )
+
+let help_named :
+  ref (list string) -> ref spec -> list (string, string) -> string / alloc, fail oom :=
+  | path spec children -> (
+    let lines := help_lines_named path spec children;
     "${text.join "\n" (ref lines)}\n"
   )
 
-let help_lines : ref spec -> list string / alloc, fail oom :=
-  | app -> (
+let help_lines_named :
+  ref (list string) -> ref spec -> list (string, string) ->
+    list string / alloc, fail oom :=
+  | path spec children -> (
+    let shown := text.join " " path;
     let (
-      name      := name,
+      name      := _,
       about     := about,
       version   := version,
       options   := flags,
       arguments := args
-    ) := app;
-    let head           := cons ("${name} - ${about}", cons ("", cons (usage app, nil)));
+    ) := spec;
+    let head := cons (
+      "${shown} - ${about}",
+      cons ("", cons (usage_named path spec, nil))
+    );
     let option_lines   := option_section flags version;
     let argument_lines := argument_section args;
-    list.append argument_lines (list.append option_lines head)
+    let command_lines  := command_section children;
+    list.append command_lines (
+      list.append argument_lines (list.append option_lines head)
+    )
+  )
+
+let command_section : list (string, string) -> list string / alloc, fail oom :=
+  | children -> (
+    let any := list.any (| _ -> true) children;
+    match any with
+      | false -> nil
+      | true  -> (
+        let heading : list string := cons ("", cons ("Commands:", nil));
+        let lines := list.map command_line children;
+        list.append lines heading
+      )
+  )
+
+let command_line : (string, string) -> string / alloc, fail oom :=
+  | (name, about) -> "  ${name}  ${about}"
+
+let child_summaries : ref (list command) -> list (string, string) / alloc, fail oom :=
+  | children -> list.reverse (list.look summary_step nil children)
+
+let summary_step :
+  list (string, string) -> ref command -> list (string, string) / alloc, fail oom :=
+  | made child -> (
+    let spec := command_spec child;
+    cons (("${spec_name spec}", "${spec_about spec}"), made)
   )
 
 let option_section :
@@ -412,3 +539,29 @@ let argument_line_step : list string -> ref argument -> list string / alloc, fai
 
 let argument_line : ref argument -> string / alloc, fail oom :=
   | a -> "  ${a.name}  ${a.about}"
+
+let command_spec : ref command -> ref spec :=
+  | leaf spec       -> spec
+  | group (spec, _) -> spec
+
+let child_named : ref command -> str -> option (ref command) :=
+  | node wanted -> match node with
+    | leaf _              -> none
+    | group (_, children) -> find_child children wanted
+
+let find_child : ref (list command) -> str -> option (ref command) :=
+  | nil _ -> none
+  | (cons (child, rest)) wanted -> match command_named child wanted with
+    | true  -> some child
+    | false -> find_child rest wanted
+
+let command_named : ref command -> str -> bool :=
+  | child wanted -> text.equal (spec_name (command_spec child)) wanted
+
+let spec_name : ref spec -> str :=
+  | (name := name, about := _, version := _, options := _, arguments := _) ->
+    string.view name
+
+let spec_about : ref spec -> str :=
+  | (name := _, about := about, version := _, options := _, arguments := _) ->
+    string.view about

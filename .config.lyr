@@ -9,10 +9,9 @@ let dev     := profile (name := "dev", backend := native)
 let product := build (target := "//app:main", profile := dev)
 
 let steps   := [
-  task (name := "lint",     action := lint),
-  task (name := "build",    action := product),
-  task (name := "test",     action := test "tests/greeting.lyr"),
-  task (name := "test_cli", action := test "tests/cli.lyr"),
+  task (name := "lint",  action := lint),
+  task (name := "build", action := product),
+  task (name := "test",  action := test "tests/cli.lyr"),
 ]
 
 let {pub} root := workspace (

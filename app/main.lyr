@@ -1,14 +1,16 @@
-// note: write one line with optional tags. The command line is described
-// as a value, and cli.interpret reads it and says what to do next.
+// note: write a line with optional tags. The command line is a tree of
+// commands, and cli.interpret reads it and says what to do next.
 let env.core.(
-  bool.(false, true),
+  bool.(bool, false, true),
   effect.(fail, log),
   failure.(oom),
   mem.(alloc, ref),
   option.(none, some),
+  text.(string),
 )
 let env.deps.cli.frame.(
-  argument, flag, found, has, interpret, refuse, run, show, spec, value_of,
+  argument, call, command, flag, found, group, has, interpret, leaf, refuse, run, show,
+  spec, value_of,
 )
 let env.std.(
   host.(arguments, failure, success),
@@ -20,40 +22,63 @@ let env.std.(
 
 // The command line of the program. A value of the top level has no effects,
 // so this is a function: making strings allocates.
-let app : () -> spec / alloc, fail oom :=
-  | () -> (
-    let loud := flag (
+let loud_flag : () -> flag / alloc, fail oom :=
+  | () ->
+    flag (
       name  := "loud",
       about := "write with an exclamation mark",
       takes := false,
-      short := some "l"
+      short := some "l",
+    )
+
+let text_arg : () -> argument / alloc, fail oom :=
+  | () ->
+    argument (
+      name  := "text",
+      about := "the words to write",
+      needs := true,
+      many  := true,
+    )
+
+let root : () -> command / alloc, fail oom :=
+  | () -> (
+    let say_loud := loud_flag ();
+    let say_text := text_arg ();
+    let say : spec := (
+      name      := "say",
+      about     := "write the words",
+      version   := none,
+      options   := cons (say_loud, nil),
+      arguments := cons (say_text, nil),
     );
-    let tag := flag (
+    let tag_loud := loud_flag ();
+    let tag_flag := flag (
       name  := "tag",
       about := "a tag for the line",
       takes := true,
-      short := some "t"
+      short := some "t",
     );
-    (
+    let tag_text := text_arg ();
+    let tag_cmd : spec := (
+      name      := "tag",
+      about     := "write a tag in front of the words",
+      version   := none,
+      options   := cons (tag_loud, cons (tag_flag, nil)),
+      arguments := cons (tag_text, nil),
+    );
+    let top : spec := (
       name      := "note",
       about     := "write a line with optional tags",
       version   := some "0.1.0",
-      options   := cons (loud, cons (tag, nil)),
-      arguments := cons (
-        argument (
-          name  := "text",
-          about := "the words to write",
-          needs := true,
-          many  := true
-        ),
-        nil
-      ),
-    )
+      options   := nil,
+      arguments := nil,
+    );
+    group (top, cons (leaf say, cons (leaf tag_cmd, nil)))
   )
 
 let main :=
   | () -> (
-    let program := app ();
+    let program := root ();
     let words   := arguments ();
     match interpret program words with
       | show answer   -> (
@@ -64,23 +89,50 @@ let main :=
         print reason;
         failure 2
       )
-      | run parsed    -> (
-        write parsed;
+      | run call -> (
+        finish call;
         success
       )
   )
 
-let write : found -> () / alloc, fail oom, log :=
+// Each subcommand has its own handler.
+let finish : call -> () / alloc, fail oom, log :=
+  | (path := path, found := found) -> match path with
+    | cons (name, nil) -> dispatch name found
+    | _                -> println "note: no command"
+
+let dispatch : string -> ref found -> () / alloc, fail oom, log :=
+  | name found -> match text.equal (string.view name) "say" with
+    | true  -> say found
+    | false -> match text.equal (string.view name) "tag" with
+      | true  -> tagged found
+      | false -> println "note: no such command"
+
+let say : ref found -> () / alloc, fail oom, log :=
   | parsed -> (
-    let loud     := has "loud" parsed;
-    let tag      := value_of "tag" parsed;
-    let operands := parsed.operands;
-    let words    := list.map (| word -> "${word}") operands;
-    let body     := text.join " " (ref words);
-    let marked   := match loud with
-      | true  -> "${body}!"
-      | false -> body;
-    match tag with
-      | none      -> println marked
+    let body := body_of parsed;
+    let loud := has "loud" parsed;
+    println (marked body loud)
+  )
+
+let tagged : ref found -> () / alloc, fail oom, log :=
+  | parsed -> (
+    let body   := body_of parsed;
+    let loud   := has "loud" parsed;
+    let marked := marked body loud;
+    match value_of "tag" parsed with
+      | none      -> println "note: tag needs --tag"
       | some name -> println "#${name} ${marked}"
   )
+
+let body_of : ref found -> string / alloc, fail oom :=
+  | parsed -> (
+    let parts := list.look (| made word -> cons ("${word}", made)) nil parsed.operands;
+    let ordered := list.reverse parts;
+    text.join " " (ref ordered)
+  )
+
+let marked : string -> bool -> string / alloc, fail oom :=
+  | body loud -> match loud with
+    | true  -> "${body}!"
+    | false -> body

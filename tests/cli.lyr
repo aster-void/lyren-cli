@@ -9,83 +9,150 @@ let env.core.(
   text.(str, string),
 )
 let env.deps.cli.frame.(
-  argument, flag, found, has, interpret, message, operand, parse, refuse, run, show,
-  spec, value_of,
+  argument, command, flag, found, group, has, help_of, interpret, leaf, message,
+  operand, parse, refuse, run, show, spec, value_of,
 )
-let env.std.(list.(cons, list, nil), testing.(expect, it, suite), text)
+let env.std.(list, list.(cons, list, nil), testing.(expect, it, suite), text)
 
+let verbose_flag : () -> flag / alloc, fail oom :=
+  | () ->
+    flag (name := "verbose", about := "say more", takes := false, short := some "v")
+
+let tag_flag : () -> flag / alloc, fail oom :=
+  | () -> flag (name := "tag", about := "a tag", takes := true, short := some "t")
+
+let text_arg : () -> argument / alloc, fail oom :=
+  | () -> argument (name := "text", about := "the note", needs := true, many := true)
+
+// The spec that the parse cases read.
 let app : () -> spec / alloc, fail oom :=
   | () -> (
-    let verbose := flag (
-      name  := "verbose",
-      about := "say more",
-      takes := false,
-      short := some "v"
-    );
-    let tag := flag (name := "tag", about := "a tag", takes := true, short := some "t");
+    let verbose := verbose_flag ();
+    let tag     := tag_flag ();
+    let text    := text_arg ();
     (
       name      := "note",
       about     := "take notes",
       version   := some "1.2.3",
       options   := cons (verbose, cons (tag, nil)),
-      arguments := cons (
-        argument (name := "text", about := "the note", needs := true, many := true),
-        nil
-      ),
+      arguments := cons (text, nil),
     )
+  )
+
+// The tree that the interpret cases read: note say and note tag.
+let root : () -> command / alloc, fail oom :=
+  | () -> (
+    let say_verbose := verbose_flag ();
+    let say_text    := text_arg ();
+    let say : spec := (
+      name      := "say",
+      about     := "say the words",
+      version   := none,
+      options   := cons (say_verbose, nil),
+      arguments := cons (say_text,    nil),
+    );
+    let tag_verbose := verbose_flag ();
+    let tag_one     := tag_flag ();
+    let tag_text    := text_arg ();
+    let tag : spec := (
+      name      := "tag",
+      about     := "tag the words",
+      version   := none,
+      options   := cons (tag_verbose, cons (tag_one, nil)),
+      arguments := cons (tag_text, nil),
+    );
+    let top : spec := (
+      name      := "note",
+      about     := "take notes",
+      version   := some "1.2.3",
+      options   := nil,
+      arguments := nil,
+    );
+    group (top, cons (leaf say, cons (leaf tag, nil)))
   )
 
 let main :=
   | () -> with suite
     with it "reads a setting after ="
       expect (
-        outcome_text (words "--tag=x hello")
+        parse_text (words "--tag=x hello")
       ) "tag=some x first=some hello loud=false"
     with it "reads a short name and its next argument"
       expect (
-        outcome_text (words "-t work --verbose hi")
+        parse_text (words "-t work --verbose hi")
       ) "tag=some work first=some hi loud=true"
     with it "keeps the text after the first ="
-      expect (
-        outcome_text (words "--tag=a=b hi")
-      ) "tag=some a=b first=some hi loud=false"
+      expect (parse_text (words "--tag=a=b hi")) "tag=some a=b first=some hi loud=false"
     with it "takes every argument after -- as a value"
-      expect (outcome_text (words "hi -- --tag")) "tag=none first=some hi loud=false"
+      expect (parse_text (words "hi -- --tag")) "tag=none first=some hi loud=false"
     with it "refuses an option that no one knows"
-      expect (outcome_text (words "--bogus hi")) "err no option --bogus"
+      expect (parse_text (words "--bogus hi")) "err no option --bogus"
     with it "refuses a setting without its value"
-      expect (outcome_text (words "--tag")) "err option --tag needs a value"
+      expect (parse_text (words "--tag")) "err option --tag needs a value"
     with it "refuses a switch with a value"
-      expect (
-        outcome_text (words "--verbose=1 hi")
-      ) "err option --verbose takes no value"
+      expect (parse_text (words "--verbose=1 hi")) "err option --verbose takes no value"
     with it "refuses a missing argument"
-      expect (outcome_text nil) "err missing argument <text>"
-    with it "shows the help for --help"
+      expect (parse_text nil) "err missing argument <text>"
+    with it "chooses the first subcommand"
+      expect (outcome_of (words "say hi")) "say|tag=none first=some hi loud=false"
+    with it "gives the options to the chosen subcommand"
+      expect (
+        outcome_of (words "tag --tag=x hi")
+      ) "tag|tag=some x first=some hi loud=false"
+    with it "gives a switch to the chosen subcommand"
+      expect (
+        outcome_of (words "say --verbose hi")
+      ) "say|tag=none first=some hi loud=true"
+    with it "refuses an option of another subcommand"
+      expect (
+        outcome_of (words "say --tag=x hi")
+      ) "refuse note say: no option --tag\nUsage: note say [OPTIONS] <text>...\n"
+    with it "refuses a word that no subcommand has"
+      expect (
+        outcome_of (words "bogus hi")
+      ) "refuse note: unexpected argument 'bogus'\nUsage: note\n"
+    with it "shows the help of the root"
       expect (
         outcome_of (words "--help")
-      ) "show note - take notes\n\nUsage: note [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -t, --tag <value>  a tag\n  -h, --help  show this help\n      --version  show the version\n\nArguments:\n  text  the note\n"
-    with it "shows the version for --version"
-      expect (outcome_of (words "--version")) "show note 1.2.3\n"
-    with it "refuses a bad argument through interpret"
+      ) "show note - take notes\n\nUsage: note\n\nOptions:\n  -h, --help  show this help\n      --version  show the version\n\nCommands:\n  say  say the words\n  tag  tag the words\n"
+    with it "shows the help of a subcommand"
       expect (
-        outcome_of (words "--bogus hi")
-      ) "refuse note: no option --bogus\nUsage: note [OPTIONS] <text>...\n"
+        outcome_of (words "say --help")
+      ) "show note say - say the words\n\nUsage: note say [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -h, --help  show this help\n\nArguments:\n  text  the note\n"
+    with it "shows the version of the root"
+      expect (outcome_of (words "--version")) "show note 1.2.3\n"
+    with it "finds the help of a path"
+      expect (
+        help_at "say"
+      ) "note say - say the words\n\nUsage: note say [OPTIONS] <text>...\n\nOptions:\n  -v, --verbose  say more\n  -h, --help  show this help\n\nArguments:\n  text  the note\n"
+    with it "has no help for a path that misses"
+      expect (help_at "nope") "none"
 
 // The arguments of a case, split at the spaces.
 let words : str -> list string / alloc, fail oom :=
   | line -> text.parts " " line
 
-let outcome_text : list string -> string / alloc, fail oom :=
+let parse_text : list string -> string / alloc, fail oom :=
   | args -> match parse (app ()) args with
     | ok parsed -> parsed_text parsed
     | err flaw  -> "err ${message flaw}"
 
 let outcome_of : list string -> string / alloc, fail oom :=
-  | args -> match interpret (app ()) args with
+  | args -> match interpret (root ()) args with
     | show text   -> "show ${text}"
     | refuse text -> "refuse ${text}"
-    | run parsed  -> parsed_text parsed
+    | run (path := path, found := found) -> "${path_text path}|${parsed_text found}"
+
+let help_at : str -> string / alloc, fail oom :=
+  | name -> match help_of (root ()) (cons ("${name}", nil)) with
+    | none      -> "none"
+    | some text -> text
+
+let path_text : list string -> string / alloc, fail oom :=
+  | path -> (
+    let parts := list.map (| name -> "${name}") path;
+    text.join " " (ref parts)
+  )
 
 let parsed_text : ref found -> string / alloc, fail oom :=
   | parsed -> (
